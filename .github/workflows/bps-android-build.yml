@@ -1,0 +1,149 @@
+name: BPS Cloud Build & Deploy
+
+on:
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: 'Modo (build | deploy | both)'
+        required: true
+        default: 'build'
+      android_output:
+        description: 'Saida Android (apk | aab | both)'
+        required: false
+        default: 'apk'
+
+permissions:
+  contents: write
+
+jobs:
+  build_and_deploy:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - name: Instalar dependencias (se existir package.json)
+        run: |
+          if [ -f "package.json" ]; then
+            npm ci --legacy-peer-deps || npm install --legacy-peer-deps
+          fi
+
+      - name: Build web (se existir script build)
+        run: |
+          if [ -f "package.json" ] && node -e "const p=require('./package.json'); process.exit(p.scripts && p.scripts.build ? 0 : 1)"; then
+            npm run build
+          fi
+
+      - name: Setup JDK (Android)
+        if: ${{ inputs.mode == 'build' || inputs.mode == 'both' }}
+        uses: actions/setup-java@v4
+        with:
+          distribution: 'temurin'
+          java-version: '21'
+
+      - name: Preparar e sincronizar Capacitor Android
+        if: ${{ inputs.mode == 'build' || inputs.mode == 'both' }}
+        run: |
+          if [ ! -d "android" ]; then
+            echo "Pasta android/ ausente: preparando Capacitor automaticamente..."
+            if [ ! -f "package.json" ]; then
+              npm init -y
+            fi
+            WEB_DIR="."
+            if [ -z "$WEB_DIR" ]; then
+              for d in dist build out www public; do
+                if [ -d "$d" ] && [ -f "$d/index.html" ]; then WEB_DIR="$d"; break; fi
+              done
+            fi
+            if [ -z "$WEB_DIR" ]; then
+              mkdir -p bps_web_dist
+              cp -r ./* bps_web_dist/ 2>/dev/null || true
+              rm -rf bps_web_dist/node_modules bps_web_dist/.git bps_web_dist/.github bps_web_dist/bps_web_dist
+              WEB_DIR="bps_web_dist"
+            fi
+            REPO_SLUG=$(echo "${{ github.event.repository.name }}" | tr '[:upper:]' '[:lower:]' | sed 's/[^a-z0-9]//g')
+            APP_ID="com.lucov2016.glubfinances"
+            if [ -z "$APP_ID" ]; then APP_ID="com.bps.${REPO_SLUG:-app}"; fi
+            APP_NAME="Glub Finances"
+            if [ -z "$APP_NAME" ]; then APP_NAME="${{ github.event.repository.name }}"; fi
+            npm install --no-audit --no-fund --legacy-peer-deps @capacitor/core @capacitor/cli @capacitor/android
+            if [ ! -f "capacitor.config.json" ] && [ ! -f "capacitor.config.ts" ]; then
+              APP_ID="$APP_ID" APP_NAME="$APP_NAME" WEB_DIR="$WEB_DIR" node -e "const fs=require('fs');fs.writeFileSync('capacitor.config.json',JSON.stringify({appId:process.env.APP_ID,appName:process.env.APP_NAME,webDir:process.env.WEB_DIR},null,2));"
+            fi
+            npx cap add android
+          fi
+          if [ -f "resources/icon.png" ]; then
+            echo "Aplicando resources/icon.png e Splash nas densidades Android..."
+            npx --yes @capacitor/assets generate --android || true
+          fi
+          npx cap sync android
+
+      - name: Configurar assinatura via Secrets (se presentes)
+        if: ${{ inputs.mode == 'build' || inputs.mode == 'both' }}
+        env:
+          KEYSTORE_BASE64: ${{ secrets.BPS_KEYSTORE_BASE64 }}
+          KEYSTORE_PASSWORD: ${{ secrets.BPS_KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.BPS_KEY_ALIAS }}
+        run: |
+          if [ -n "$KEYSTORE_BASE64" ] && [ -d "android/app" ]; then
+            echo "$KEYSTORE_BASE64" | base64 --decode > android/app/release.keystore
+            cat <<EOF > android/keystore.properties
+          storeFile=release.keystore
+          storePassword=$KEYSTORE_PASSWORD
+          keyAlias=$KEY_ALIAS
+          keyPassword=$KEYSTORE_PASSWORD
+          EOF
+          fi
+
+      - name: Compilar Android (Gradle)
+        if: ${{ inputs.mode == 'build' || inputs.mode == 'both' }}
+        working-directory: android
+        run: |
+          chmod +x ./gradlew
+          OUT="${{ inputs.android_output }}"
+          if [ "$OUT" = "aab" ]; then
+            ./gradlew bundleRelease
+          elif [ "$OUT" = "both" ]; then
+            ./gradlew assembleRelease bundleRelease
+          elif [ -f "keystore.properties" ]; then
+            ./gradlew assembleRelease
+          else
+            ./gradlew assembleDebug
+          fi
+
+      - name: Publicar artefato APK/AAB
+        if: ${{ inputs.mode == 'build' || inputs.mode == 'both' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: bps-android-release
+          path: |
+            android/app/build/outputs/apk/release/*.apk
+            android/app/build/outputs/apk/debug/*.apk
+            android/app/build/outputs/bundle/release/*.aab
+          if-no-files-found: ignore
+
+      - name: Publicar APK direto (Release bps-latest)
+        if: ${{ inputs.mode == 'build' || inputs.mode == 'both' }}
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          APK_FILE=$(ls android/app/build/outputs/apk/release/*.apk android/app/build/outputs/apk/debug/*.apk 2>/dev/null | head -n 1 || true)
+          if [ -n "$APK_FILE" ]; then
+            gh release create bps-latest "$APK_FILE" --title "Último APK (BPS)" --notes "APK gerado automaticamente pelo Builder Ployer Studio" --clobber || gh release upload bps-latest "$APK_FILE" --clobber
+          fi
+
+      - name: Deploy Firebase Hosting
+        if: ${{ inputs.mode == 'deploy' || inputs.mode == 'both' }}
+        env:
+          FIREBASE_TOKEN: ${{ secrets.FIREBASE_TOKEN }}
+        run: |
+          if [ -z "$FIREBASE_TOKEN" ]; then
+            echo "::error title=FIREBASE_TOKEN ausente::Configure o secret FIREBASE_TOKEN nas chaves do repositório GitHub para habilitar o Deploy Firebase Hosting."
+            exit 1
+          fi
+          npx firebase-tools deploy --only hosting --project financeiro-8b76d --token "$FIREBASE_TOKEN"
